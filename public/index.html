@@ -350,8 +350,9 @@ function renderHost(){
   if(state.phase==='day')   mid=hostDay();
   const dispatch = (state.round===1 && state.phase==='night') ? whatsappPanel() : '';
   if(state.teams){
-    // the WhatsApp panel is static, so chat traffic doesn't reset its "Sent" marks
-    paintNight(state.roster.map(p=>p.id).join(), { hostTeams:mid, dispatch, rest:`
+    // the WhatsApp panel is static, so chat traffic doesn't reset its "Sent" marks;
+    // roles are in the key so "New game" on night 1 redraws it with the new ones
+    paintNight(state.roster.map(p=>p.id+p.role).join(), { hostTeams:mid, dispatch, rest:`
       <div class="panel"><h2 class="sec">Everyone (God view)</h2>${statLine()}${rosterBlock(true)}</div>
       <div class="panel"><h2 class="sec">God's narration</h2>${logBlock()}</div>
       <div class="row mt">
@@ -474,7 +475,8 @@ function teamPicks(t){
 }
 function playerTeamNight(){
   const t=state.team;
-  paintNight('team-'+t.role, {
+  // teammates are in the key so a draft never carries over to a reshuffled team
+  paintNight(`team-${t.role}-${t.members.map(id=>nameOf(id)).join()}`, {
     picks:teamPicks(t),
     chat:`<div class="panel"><h2 class="sec">Team chat</h2>
       <p class="hint">Only your living teammates and God can read this. It clears at dawn.</p>
