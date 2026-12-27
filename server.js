@@ -125,9 +125,9 @@ function aliveOf(room, role) {
 }
 
 /* ------------------------- view building -------------------------- */
-// A "spectator" (host or dead player) sees everything, including roles.
-// A living player sees names + alive status + their own role only
-// (mafia additionally see their fellow mafia).
+// The host always sees every role; everyone does once the game is over.
+// Until then a player sees only their own role, plus their teammates' while
+// alive. Dead players get no extra roles, so they have nothing to leak.
 function buildView(room, socketId) {
   const me = room.players[socketId];
   const isHost = socketId === room.hostId;
@@ -136,7 +136,8 @@ function buildView(room, socketId) {
 
   const roster = playersArr(room).map((p) => {
     const showRole =
-      spectator ||
+      isHost ||
+      room.phase === 'over' ||
       (me && p.id === me.id) ||
       // teammates recognize each other — mafia know their fellow mafia,
       // detectives know their fellow detectives
@@ -566,7 +567,7 @@ io.on('connection', (socket) => {
     if (!room || !room.voting || Date.now() >= room.voting.endsAt) return;
     const me = room.players[socket.id];
     const target = room.players[targetId];
-    if (!me || !me.alive || !target || !target.alive) return;
+    if (!me || !me.alive || !target || !target.alive || target === me) return; // no self-votes
     room.voting.votes[me.id] = targetId;
     pushState(room);
   });

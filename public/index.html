@@ -103,6 +103,7 @@
 
   /* day voting */
   .votetimer{font-family:'Space Mono',monospace;font-weight:700;font-size:44px;text-align:center}
+  .target:disabled{cursor:default}
   .target .cnt{margin-left:auto;font-family:'Space Mono',monospace;font-weight:700}
   .votes{font-size:14px;line-height:1.8}
 
@@ -311,7 +312,7 @@ function pollBlock(canVote){
   const count=(id)=>Object.values(votes).filter(t=>t===id).length;
   return `<div class="votetimer" id="voteTimer" role="timer">${clockText()}</div>
     <p class="hint center">${Object.keys(votes).length}/${alive.length} voted</p>
-    <div class="targets mt">${alive.map(p=>`<button class="target ${mine===p.id?'chosen':''}" aria-pressed="${mine===p.id}" ${canVote?`onclick="dayVote('${p.id}')"`:'disabled'}>
+    <div class="targets mt">${alive.map(p=>`<button class="target ${mine===p.id?'chosen':''}" aria-pressed="${mine===p.id}" ${canVote && p.id!==state.you.id?`onclick="dayVote('${p.id}')"`:'disabled'}>
       ${escapeHtml(p.name)}<span class="cnt">${count(p.id)}</span></button>`).join('')}</div>
     ${voteLines(votes)}`;
 }
@@ -470,13 +471,13 @@ function renderPlayer(){
   if(state.phase==='lobby') return playerLobby();
   if(state.phase==='over')  return gameOver(false);
 
-  // dead player = spectator with god view
+  // dead player = spectator: follows along, but roles stay secret until the end
   if(state.spectator){
     app.innerHTML=`
       <div class="panel center"><h2 class="sec">You're out — spectating</h2>
-        <p class="hint">You can see everything now. Watch the rest play out; don't tip off the living!</p></div>
+        <p class="hint">Watch the rest play out. Roles stay secret until the game ends.</p></div>
       ${state.voting?`<div class="panel"><h2 class="sec">Day ${state.round} — voting is open</h2>${pollBlock(false)}</div>`:''}
-      <div class="panel"><h2 class="sec">Everyone (God view)</h2>${statLine()}${rosterBlock(true)}</div>
+      <div class="panel"><h2 class="sec">The town</h2>${statLine()}${rosterBlock(true)}</div>
       <div class="panel"><h2 class="sec">Narration</h2>${logBlock()}</div>`;
     return;
   }
@@ -550,7 +551,7 @@ function playerDay(){
   if(state.voting) return `<div class="panel">
     <h2 class="sec">Day ${state.round} — vote someone out</h2>
     ${pollBlock(true)}
-    <p class="hint mt">Tap one name. Tap another to move your vote. Everyone can see it. Most votes dies; on a tie, no one does.</p>
+    <p class="hint mt">Tap one name. Tap another to move your vote. You can't vote for yourself. Everyone can see it. Most votes dies; on a tie, no one does.</p>
   </div>${investigation}`;
   return `<div class="panel center">
     <h2 class="sec">Day ${state.round}</h2>

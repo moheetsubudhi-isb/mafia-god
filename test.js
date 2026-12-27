@@ -80,13 +80,17 @@ const tests = {
     await send(a, 'startVoting');
     assert.equal(g.host.view.voting, null, 'only the host opens voting');
     await send(g.host, 'startVoting');
-    await vote(a, c); await vote(a, d); await vote(b, d);
+    await vote(a, a);
+    assert.deepEqual(a.view.voting.votes, {}, 'no self-votes');
+    await vote(a, c); await vote(a, a); await vote(a, d); await vote(b, d);
     assert.deepEqual(c.view.voting.votes, { [a.id]: d.id, [b.id]: d.id });
     assert(c.view.roster.filter((p) => p.role).length === 1, 'roles stay hidden');
     await send(g.host, 'dayEliminate', { targetId: c.id });
     assert.equal(g.host.view.phase, 'day', 'manual entry blocked while voting');
     await send(g.host, 'endVoting');
     assert(!isAlive(g, d)); assert.equal(g.host.view.phase, 'night'); assert.equal(g.host.view.round, 2);
+    const seen = d.view.roster.filter((p) => p.role).map((p) => p.id);
+    assert.deepEqual(seen, [d.id], 'the dead see only their own role');
     await send(g.host, 'endVoting');
     assert.equal(g.host.view.round, 2, 'closing twice does nothing');
     // next day: votes start empty and the dead cannot vote or be voted for
@@ -116,6 +120,7 @@ const tests = {
     await toDay(g); await send(g.host, 'startVoting');
     await vote(g.by('villager')[0], g.by('mafia')[0]); await send(g.host, 'endVoting');
     assert.equal(g.host.view.phase, 'over'); assert.equal(g.host.view.winner, 'town');
+    for (const p of g.players) assert(p.view.roster.every((r) => r.role), 'all roles shown at the end');
   },
   async 'reconnecting keeps one vote and votes against you'() {
     const g = await game(6, { mafia: 1, doctor: 0, detective: 0 });
@@ -170,7 +175,7 @@ async function timerAndRestart() {
   await toDay(g); await send(g.host, 'startVoting'); await vote(a, b);
   await until(() => g.host.view.phase === 'night', 'timer closes voting');
   assert.equal(aliveCount(g), 4);
-  await vote(a, a); assert.equal(g.host.view.voting, null, 'late vote ignored');
+  await vote(a, g.by('mafia')[0]); assert.equal(g.host.view.voting, null, 'late vote ignored');
   // restart mid-vote: the timer resumes and still closes the vote
   await toDay(g); await send(g.host, 'startVoting');
   await stop(); await boot(1500);

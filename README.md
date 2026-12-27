@@ -6,7 +6,7 @@ discussion happens on **WhatsApp**; voting happens in the app, on a 5-minute tim
 
 - **Host screen** = the God console (sees every role, drives the game).
 - **Player screen** = their secret role + private night actions.
-- **Dead players** = spectators with full god-view.
+- **Dead players** = spectators. Roles stay hidden from them until the game ends.
 - **Roles:** Mafia, Doctor, Detective, Villager (host sets how many of each).
 
 ---
@@ -107,7 +107,7 @@ Keep the app itself running with pm2 (same as Option A).
    **Resolve night** and it announces who died. If the mafia vote is tied, you pick
    the victim from the tied names.
 6. Everyone discusses on **WhatsApp**, then you hit **Start voting**. Players have
-   5 minutes and can see each other's votes. The top-voted player dies and the next
+   5 minutes and can see each other's votes. Nobody can vote for themselves. The top-voted player dies and the next
    night begins; on a tie, or with no votes, no one dies. You can end voting early,
    cancel it, or enter a result by hand.
 7. Repeat until the app declares Town or Mafia the winner.
