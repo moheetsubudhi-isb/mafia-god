@@ -7,6 +7,7 @@ discussion happens on **WhatsApp**; voting happens in the app, on a 5-minute tim
 - **Host screen** = the God console (sees every role, drives the game).
 - **Player screen** = their secret role + private night actions.
 - **Dead players** = spectators. Roles stay hidden from them until the game ends.
+- **Offline or online:** the host picks one when creating the room (see section 4).
 - **Roles:** Mafia, Doctor, Detective, Villager (host sets how many of each).
 
 ---
@@ -114,6 +115,22 @@ Keep the app itself running with pm2 (same as Option A).
 
 ---
 
+## 4. Offline and online games
+
+**Offline** (the default) is for playing in the same place, and works as described above.
+
+**Online** is for players who are apart. The only difference is the night:
+
+- Two or more living Mafia, Doctors or Detectives get a private team room, where they
+  chat and see each other's picks. The host can read every team's chat. It clears at dawn.
+- A team acts only when **more than half** of its living members pick the same person:
+  2 of 2, 2 of 3, 3 of 4. There are no ties and no random picks.
+- The host sees which teams have decided. **Resolve anyway** ends the night early; an
+  undecided team does nothing.
+- A role with one living member just picks, with no chat. Villagers see no sign of the chats.
+
+---
+
 ## Sending roles on WhatsApp
 
 When players join they can enter a WhatsApp number (with country code, no `+`).
@@ -134,4 +151,4 @@ Numbers are only ever visible to the host and are never sent to other players.
 - The host leaving closes the room. (Players dropping mid-game stay in.)
 - Change the port with `PORT=8080 npm start`.
 - Run the tests with `npm test`.
-- v2 ideas (not built yet): in-app chat, more roles.
+- v2 ideas (not built yet): day chat, more roles.

@@ -43,9 +43,9 @@ async function until(check, what) {
   for (let i = 0; i < 100; i++) { if (check()) return; await sleep(30); }
   assert.fail(`timed out: ${what}`);
 }
-async function game(n, config) {
+async function game(n, config, mode) {
   const host = await connect();
-  const { code, hostToken } = await ask(host, 'createRoom', { config });
+  const { code, hostToken } = await ask(host, 'createRoom', { config, mode });
   const players = [];
   for (let i = 0; i < n; i++) {
     const s = await connect();
@@ -68,6 +68,7 @@ async function rejoin(g, s) {
 const aliveCount = (g) => g.host.view.counts.alive;
 const isAlive = (g, s) => g.host.view.roster.find((p) => p.id === s.id).alive;
 const toDay = (g) => send(g.host, 'resolveNight');
+const chat = (s, text) => ask(s, 'teamChat', { text });
 const vote = (s, t) => send(s, 'dayVote', { targetId: t.id });
 
 const tests = {
@@ -165,7 +166,127 @@ const tests = {
     await toDay(g); await send(g.host, 'breakTie', { targetId: a.id });
     assert(isAlive(g, a)); assert(g.host.view.lastNight.saved);
   },
+  async 'offline is the default and has no team rooms'() {
+    const g = await game(7, { mafia: 2, doctor: 2, detective: 0 });
+    const [m] = g.by('mafia');
+    assert.equal(g.host.view.mode, 'offline');
+    assert.equal(m.view.team, null); assert.equal(g.host.view.teams, null);
+    assert.equal((await chat(m, 'hello')).ok, false);
+    const odd = await connect();
+    await ask(odd, 'createRoom', { config: {}, mode: 'nonsense' }); await sleep(60);
+    assert.equal(odd.view.mode, 'offline');
+  },
+  async 'online: chat reaches only living teammates and God'() {
+    const g = await game(9, { mafia: 2, doctor: 2, detective: 1 }, 'online');
+    let [m1, m2] = g.by('mafia'); const [d1, d2] = g.by('doctor'); const [det] = g.by('detective');
+    const villagers = g.by('villager');
+    const outsiders = [d1, d2, det, ...villagers];
+    let leaks = 0;
+    for (const p of outsiders) p.on('state', () => leaks++);
+    assert((await chat(m1, '  <b>secret plan</b>  ')).ok); await sleep(60);
+    await send(m1, 'nightAction', { type: 'mafia', targetId: d1.id });
+    assert.equal(leaks, 0, 'nobody else is even notified');
+    assert.deepEqual(m2.view.team.chat, [{ from: m1.id, name: m2.view.roster.find((p) => p.id === m1.id).name, text: '<b>secret plan</b>' }]);
+    assert.equal(m2.view.team.votes[m1.id], d1.id);
+    assert.equal(g.host.view.teams.find((t) => t.role === 'mafia').chat.length, 1);
+    // a full refresh to everyone still leaks nothing
+    m1 = await rejoin(g, m1);
+    assert.equal(m1.view.team.chat[0].from, m1.id, 'your own lines stay yours after a reconnect');
+    assert.equal(m1.view.team.votes[m1.id], d1.id);
+    for (const p of outsiders) {
+      assert(!JSON.stringify(p.view).includes('secret plan'));
+      assert.equal(p.view.teams, null); assert.equal(p.view.mafiaVotes, null);
+    }
+    assert.equal(d1.view.team.role, 'doctor'); assert.deepEqual(d1.view.team.chat, []);
+    // a role with one member picks alone; villagers and God cannot post
+    assert.equal(det.view.team, null); assert.equal(det.view.myAction.type, 'detective');
+    for (const s of [det, villagers[0], g.host]) assert.equal((await chat(s, 'hi')).ok, false);
+    assert.equal(villagers[0].view.team, null); assert.equal(villagers[0].view.myAction, null);
+    // limits, and junk input does not crash the server
+    assert.equal((await chat(m2, '   ')).ok, false);
+    m2.emit('teamChat'); m2.emit('teamChat', null); m2.emit('teamChat', { text: { a: 1 } });
+    await sleep(400);
+    assert((await chat(m2, 'x'.repeat(999))).ok);
+    assert.equal((await chat(m2, 'again')).ok, false, 'too fast'); await sleep(60);
+    assert.equal(m1.view.team.chat.at(-1).text.length, 300);
+  },
+  async 'online: more than half decides, undecided teams do nothing'() {
+    const g = await game(12, { mafia: 3, doctor: 2, detective: 2 }, 'online');
+    const [m1, m2, m3] = g.by('mafia'); const [d1, d2] = g.by('doctor'); const [t1, t2] = g.by('detective');
+    const [a, b, c] = g.by('villager');
+    const team = (role) => g.host.view.teams.find((t) => t.role === role);
+    const found = []; for (const t of [t1, t2]) t.on('detectiveResult', (r) => found.push(r));
+    const kill = (s, t) => send(s, 'nightAction', { type: 'mafia', targetId: t.id });
+    await kill(m1, a); await kill(m2, b); await kill(m3, c);
+    assert.equal(team('mafia').decided, null, '1-1-1');
+    await kill(m2, a);
+    assert.equal(team('mafia').decided, a.id, '2 of 3');
+    await send(d1, 'nightAction', { type: 'doctor', targetId: a.id });
+    await send(d2, 'nightAction', { type: 'doctor', targetId: b.id });
+    assert.equal(team('doctor').decided, null, '1-1 is not a decision');
+    await send(t1, 'nightAction', { type: 'detective', targetId: m1.id });
+    await send(g.host, 'resolveNight');
+    assert.equal(g.host.view.phase, 'night', 'waits for undecided teams');
+    await send(m1, 'resolveNight', { force: true });
+    assert.equal(g.host.view.phase, 'night', 'only God can force it');
+    await send(t2, 'nightAction', { type: 'detective', targetId: m1.id });
+    await chat(m1, 'done');
+    await send(g.host, 'resolveNight', { force: true });
+    assert.equal(g.host.view.phase, 'day');
+    assert(!isAlive(g, a), 'split doctors saved nobody');
+    assert.deepEqual(found.map((f) => f.isMafia), [true, true]);
+    // next night: old chat is gone, doctors agree and save, nobody forced
+    await send(g.host, 'startVoting'); await send(g.host, 'endVoting');
+    assert.deepEqual(m1.view.team.chat, []);
+    for (const m of [m1, m2]) await kill(m, b);
+    for (const d of [d1, d2]) await send(d, 'nightAction', { type: 'doctor', targetId: b.id });
+    for (const t of [t1, t2]) await send(t, 'nightAction', { type: 'detective', targetId: c.id });
+    await send(g.host, 'resolveNight');
+    assert.equal(g.host.view.phase, 'day'); assert(isAlive(g, b)); assert(g.host.view.lastNight.saved);
+    // a mafia is voted out: 2 left, so both must agree, and the dead one is cut off
+    await send(g.host, 'dayEliminate', { targetId: m3.id });
+    assert.equal(m3.view.team, null); assert.equal((await chat(m3, 'psst')).ok, false);
+    await kill(m1, b); assert.equal(team('mafia').decided, null);
+    await kill(m2, b); assert.equal(team('mafia').decided, b.id);
+    // undecided mafia kill nobody
+    await kill(m2, c); await send(g.host, 'resolveNight', { force: true });
+    assert.equal(g.host.view.lastNight.diedName, null);
+    // last member standing: back to a solo pick
+    await send(g.host, 'dayEliminate', { targetId: m2.id });
+    assert.equal(m1.view.team, null); await kill(m1, b);
+    assert.equal(team('mafia').decided, b.id);
+  },
+  async 'online: killing a detective does not change that night\'s investigation'() {
+    const g = await game(8, { mafia: 1, doctor: 0, detective: 2 }, 'online');
+    const [m] = g.by('mafia'); const [t1, t2] = g.by('detective');
+    let split = null; t2.on('detectiveResult', (r) => (split = r));
+    await send(m, 'nightAction', { type: 'mafia', targetId: t1.id });
+    await send(t2, 'nightAction', { type: 'detective', targetId: m.id });
+    await send(g.host, 'resolveNight', { force: true });
+    assert(!isAlive(g, t1)); assert.equal(split, null, '1 of 2 is not a majority');
+  },
 };
+
+async function onlineRestart() {
+  await boot();
+  const g = await game(6, { mafia: 2, doctor: 0, detective: 0 }, 'online');
+  const [m1] = g.by('mafia');
+  await chat(m1, 'before restart'); await sleep(60);
+  // rooms saved by the previous version have no mode and no chat
+  await stop();
+  const file = path.join(DATA_DIR, 'rooms.json');
+  const saved = JSON.parse(fs.readFileSync(file));
+  const old = structuredClone(saved[g.code]); old.code = 'OLD1'; delete old.mode; delete old.night.chat;
+  fs.writeFileSync(file, JSON.stringify({ ...saved, OLD1: old }));
+  await boot();
+  const back = await connect();
+  await ask(back, 'rejoinRoom', { code: g.code, token: m1.token }); await sleep(60);
+  assert.equal(back.view.mode, 'online'); assert.equal(back.view.team.chat[0].text, 'before restart');
+  const legacy = await connect();
+  await ask(legacy, 'rejoinRoom', { code: 'OLD1', token: m1.token }); await sleep(60);
+  assert.equal(legacy.view.mode, 'offline'); assert.equal(legacy.view.team, null);
+  await stop();
+}
 
 async function timerAndRestart() {
   await boot(1500);
@@ -195,6 +316,7 @@ async function timerAndRestart() {
   for (const [name, fn] of Object.entries(tests)) { await fn(); console.log('ok -', name); }
   await stop();
   await timerAndRestart(); console.log('ok - timer closes voting, survives restarts');
+  await onlineRestart(); console.log('ok - online rooms survive restarts, older rooms stay offline');
 })().then(() => 0, (e) => { console.error(e); return 1; }).then((code) => {
   if (proc) proc.kill();
   fs.rmSync(DATA_DIR, { recursive: true, force: true });
