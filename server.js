@@ -50,6 +50,7 @@ function normalizeNight(night) {
     doctorVotes,
     detectiveVotes: night.detectiveVotes || night.investigations || {},
     mafiaTie: night.mafiaTie || null,
+    chat: night.chat || {},
   };
 }
 
@@ -88,6 +89,31 @@ function teammatesOf(room, player) {
   return playersArr(room)
     .filter((p) => p.role === player.role && p.id !== player.id)
     .map((p) => p.name);
+}
+
+/* --------------------- night teams (online mode) ------------------- */
+// Rooms are 'offline' (everyone in one place) unless created as 'online'.
+// Online, each night role with 2+ living members gets a private room to chat
+// in, and acts only when more than half of its living members pick the same
+// target. Two targets can never both have that, so there are no ties.
+const VOTE_KEY = { mafia: 'mafiaVotes', doctor: 'doctorVotes', detective: 'detectiveVotes' };
+const CHAT_MAX_CHARS = 300;
+const CHAT_MAX_LINES = 100;
+const CHAT_GAP_MS = 300;
+
+const isOnline = (room) => room.mode === 'online';
+
+function teamStatus(room, role) {
+  const members = aliveOf(room, role).map((p) => p.id);
+  const votes = room.night?.[VOTE_KEY[role]] || {};
+  const need = Math.floor(members.length / 2) + 1;
+  const tally = {};
+  for (const id of members) if (votes[id]) tally[votes[id]] = (tally[votes[id]] || 0) + 1;
+  const decided = Object.keys(tally).find((id) => tally[id] >= need) || null;
+  return { role, members, votes, need, decided, chat: room.night?.chat?.[role] || [] };
+}
+function nightTeams(room) {
+  return Object.keys(VOTE_KEY).map((role) => teamStatus(room, role)).filter((t) => t.members.length);
 }
 
 function makeCode() {
@@ -186,11 +212,17 @@ function buildView(room, socketId) {
     ? room.night?.mafiaVotes || {}
     : null;
 
+  // Online night rooms: a team's room goes to its living members only, and
+  // only while there are 2+ of them. The host can follow every team.
+  const onlineNight = isOnline(room) && room.phase === 'night';
+  const myTeam = onlineNight && myAction ? teamStatus(room, me.role) : null;
+
   return {
     code: room.code,
     phase: room.phase,
     round: room.round,
     config: room.config,
+    mode: isOnline(room) ? 'online' : 'offline',
     isHost,
     spectator,
     winner: room.winner,
@@ -204,6 +236,8 @@ function buildView(room, socketId) {
     nightStatus,
     myAction,
     mafiaVotes,
+    team: myTeam && myTeam.members.length > 1 ? myTeam : null,
+    teams: onlineNight && isHost ? nightTeams(room) : null,
     // tied targets waiting for God's decision — host only
     mafiaTie: isHost && room.phase === 'night' ? room.night?.mafiaTie || null : null,
     // day votes are public: everyone sees who is voting for whom.
@@ -221,6 +255,15 @@ function pushState(room) {
   const ids = [room.hostId, ...room.order];
   for (const id of ids) {
     if (!id) continue;
+    io.to(id).emit('state', buildView(room, id));
+  }
+  saveRooms();
+}
+
+// Team activity goes to that team and the host only, so nobody else's phone
+// reacts when a night team is busy.
+function pushTeam(room, role) {
+  for (const id of [room.hostId, ...aliveOf(room, role).map((p) => p.id)]) {
     io.to(id).emit('state', buildView(room, id));
   }
   saveRooms();
@@ -255,7 +298,7 @@ function startNight(room) {
   stopVoting(room);
   room.phase = 'night';
   room.round += 1;
-  room.night = { mafiaVotes: {}, doctorVotes: {}, detectiveVotes: {}, mafiaTie: null };
+  room.night = { mafiaVotes: {}, doctorVotes: {}, detectiveVotes: {}, mafiaTie: null, chat: {} };
   room.lastNight = null;
   narrate(room, `Night ${room.round} falls. The town is asleep.`);
   pushState(room);
@@ -281,8 +324,11 @@ function majorityPick(votes) {
 // picks one of the tied names (see 'breakTie'), which arrives as godPick.
 function resolveNight(room, godPick) {
   const n = room.night;
+  const online = isOnline(room);
+  // online: a team without a majority does nothing tonight
+  const decided = (role) => teamStatus(room, role).decided;
 
-  const targets = topTargets(n.mafiaVotes);
+  const targets = online ? [decided(ROLE.MAFIA)].filter(Boolean) : topTargets(n.mafiaVotes);
   if (targets.length > 1 && !godPick) {
     n.mafiaTie = targets;
     pushState(room);
@@ -291,7 +337,10 @@ function resolveNight(room, godPick) {
   const killId = godPick || targets[0] || null;
   // the doctors' one shared save — same majority + random tiebreak as the
   // kill, so two doctors disagreeing no longer means "whoever clicked last"
-  const saveId = majorityPick(n.doctorVotes);
+  const saveId = online ? decided(ROLE.DOCTOR) : majorityPick(n.doctorVotes);
+  // read before anyone dies: a dead detective's vote still counts tonight
+  const investigateId = online ? decided(ROLE.DETECTIVE) : majorityPick(n.detectiveVotes);
+  n.chat = {}; // team chats last one night
   const saved = !!(killId && saveId && killId === saveId);
   let diedName = null;
   if (killId && !saved) {
@@ -311,7 +360,6 @@ function resolveNight(room, godPick) {
 
   // detective investigation = the team's one shared target for the night,
   // revealed to every living detective at once (mirrors the mafia kill).
-  const investigateId = majorityPick(n.detectiveVotes);
   if (investigateId) {
     const target = room.players[investigateId];
     if (target) {
@@ -373,6 +421,7 @@ function remapVotes(room, oldId, newId) {
   if (room.night) {
     for (const k of ['mafiaVotes', 'doctorVotes', 'detectiveVotes']) room.night[k] = remap(room.night[k]);
     if (room.night.mafiaTie) room.night.mafiaTie = room.night.mafiaTie.map(swap);
+    for (const line of Object.values(room.night.chat || {}).flat()) line.from = swap(line.from);
   }
 }
 
@@ -414,7 +463,7 @@ function checkWin(room) {
 io.on('connection', (socket) => {
   socket.data.roomCode = null;
 
-  socket.on('createRoom', ({ config }, cb) => {
+  socket.on('createRoom', ({ config, mode }, cb) => {
     const clean = {
       mafia: Math.max(1, Math.min(10, parseInt(config?.mafia) || 1)),
       doctor: Math.max(0, Math.min(10, parseInt(config?.doctor) || 0)),
@@ -428,6 +477,7 @@ io.on('connection', (socket) => {
       phase: 'lobby',
       round: 0,
       config: clean,
+      mode: mode === 'online' ? 'online' : 'offline',
       players: {},
       order: [],
       night: null,
@@ -535,12 +585,35 @@ io.on('connection', (socket) => {
       // (and revealed to the whole detective team) at dawn.
       room.night.detectiveVotes[me.id] = targetId;
     }
-    pushState(room);
+    if (isOnline(room)) pushTeam(room, me.role);
+    else pushState(room);
   });
 
-  socket.on('resolveNight', () => {
+  // Online mode: private chat for a night team with 2+ living members.
+  socket.on('teamChat', (msg, cb) => {
+    const reply = typeof cb === 'function' ? cb : () => {};
+    const room = rooms[socket.data.roomCode];
+    const me = room?.players[socket.id];
+    if (!room || !isOnline(room) || room.phase !== 'night' || !me?.alive || !isTeamRole(me.role)
+      || aliveOf(room, me.role).length < 2) return reply({ ok: false, error: 'Team chat is closed.' });
+    const text = String(msg?.text ?? '').trim().slice(0, CHAT_MAX_CHARS);
+    if (!text) return reply({ ok: false, error: 'Type a message first.' });
+    const now = Date.now();
+    if (now - (socket.data.lastChat || 0) < CHAT_GAP_MS) return reply({ ok: false, error: 'Too fast. Try again.' });
+    socket.data.lastChat = now;
+    const lines = room.night.chat[me.role] || [];
+    room.night.chat[me.role] = [...lines, { from: me.id, name: me.name, text }].slice(-CHAT_MAX_LINES);
+    reply({ ok: true });
+    pushTeam(room, me.role);
+  });
+
+  socket.on('resolveNight', (opts) => {
     const room = rooms[socket.data.roomCode];
     if (!room || socket.id !== room.hostId || room.phase !== 'night') return;
+    // someone may have changed their pick just as the host pressed the button
+    if (isOnline(room) && !opts?.force && nightTeams(room).some((t) => !t.decided)) {
+      return io.to(socket.id).emit('toast', 'A team has not decided yet.');
+    }
     resolveNight(room);
   });
 

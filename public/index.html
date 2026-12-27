@@ -107,6 +107,20 @@
   .target .cnt{margin-left:auto;font-family:'Space Mono',monospace;font-weight:700}
   .votes{font-size:14px;line-height:1.8}
 
+  /* online mode */
+  .modes{display:grid;grid-template-columns:1fr 1fr;gap:9px}
+  .mode{display:block;margin:0;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--panel2);color:var(--ink);font-size:15px;letter-spacing:0;text-transform:none;cursor:pointer}
+  .mode small{display:block;margin-top:4px;font-size:12px;color:var(--muted);line-height:1.4}
+  .mode input{accent-color:var(--accent);margin:0 6px 0 0}
+  .mode:has(input:checked){border-color:var(--accent)}
+  #night{display:flex;flex-direction:column;gap:16px}
+  #night>:empty{display:none}
+  .chat{max-height:240px;overflow:auto;font-size:15px;line-height:1.5;overflow-wrap:anywhere}
+  .chat div{padding:3px 0}
+  .chatform{display:flex;gap:9px;margin-top:12px}
+  .chatform input{flex:1;min-width:0}
+  .teamrow{padding:12px 0;border-top:1px solid var(--line)}
+
   /* narration log */
   .log{font-family:'Space Mono',monospace;font-size:13px;line-height:1.7;max-height:230px;overflow:auto}
   .log .line{padding:5px 0;border-bottom:1px dashed var(--line);color:var(--muted)}
@@ -206,6 +220,7 @@ function applyTheme(){
 
 /* ----------------------------- LANDING ---------------------------- */
 let cfg = { mafia:1, doctor:1, detective:1 };
+let mode = 'offline';
 
 function landing(){
   return `
@@ -213,6 +228,10 @@ function landing(){
     <div class="panel">
       <h2 class="sec">Host a game</h2>
       <p class="hint mt8">You become <b>God</b> — you see every role and run the night. Set how many of each role; everyone else is a villager.</p>
+      <div class="modes mt" role="radiogroup" aria-label="How are you playing?">
+        ${modeOption('offline','Offline','Everyone is in the same place.')}
+        ${modeOption('online','Online','Players are apart. Night teams get a private chat.')}
+      </div>
       <div class="mt">
         ${stepperRow('mafia','Mafia')}
         ${stepperRow('doctor','Doctor')}
@@ -231,6 +250,10 @@ function landing(){
     </div>
   </div>`;
 }
+function modeOption(key,label,desc){
+  return `<label class="mode"><input type="radio" name="mode" value="${key}" ${mode===key?'checked':''} onchange="setMode('${key}')" />${label}<small>${desc}</small></label>`;
+}
+window.setMode=(m)=>{ mode=m; };
 function stepperRow(key,label){
   return `<div class="row spread" style="margin-bottom:10px">
     <div class="rolelabel"><span class="dot ${key}"></span>${label}</div>
@@ -241,7 +264,7 @@ function stepperRow(key,label){
     </div></div>`;
 }
 window.bump=(k,d)=>{ cfg[k]=Math.max(k==='mafia'?1:0,Math.min(10,cfg[k]+d)); document.getElementById('val-'+k).textContent=cfg[k]; };
-window.createRoom=()=>{ socket.emit('createRoom',{config:cfg},(r)=>{ if(r&&r.ok){ joined=true; saveSession({role:'host',code:r.code,token:r.hostToken}); } else toast('Could not create room'); }); };
+window.createRoom=()=>{ socket.emit('createRoom',{config:cfg,mode},(r)=>{ if(r&&r.ok){ joined=true; saveSession({role:'host',code:r.code,token:r.hostToken}); } else toast('Could not create room'); }); };
 window.joinRoom=()=>{
   const code=document.getElementById('joinCode').value.toUpperCase().trim();
   const name=document.getElementById('joinName').value.trim();
@@ -326,6 +349,17 @@ function renderHost(){
   if(state.phase==='night') mid=hostNight();
   if(state.phase==='day')   mid=hostDay();
   const dispatch = (state.round===1 && state.phase==='night') ? whatsappPanel() : '';
+  if(state.teams){
+    // the WhatsApp panel is static, so chat traffic doesn't reset its "Sent" marks
+    paintNight(state.roster.map(p=>p.id).join(), { hostTeams:mid, dispatch, rest:`
+      <div class="panel"><h2 class="sec">Everyone (God view)</h2>${statLine()}${rosterBlock(true)}</div>
+      <div class="panel"><h2 class="sec">God's narration</h2>${logBlock()}</div>
+      <div class="row mt">
+        <button class="btn ghost small" onclick="newGame()">New game (reshuffle roles)</button>
+        <button class="btn danger small" onclick="endGame()">End game</button>
+      </div>` }, ['dispatch']);
+    return;
+  }
   app.innerHTML = `
     ${mid}
     ${dispatch}
@@ -356,6 +390,7 @@ function hostLobby(){
       </div>
       <div class="panel">
         <h2 class="sec">Setup</h2>
+        ${state.mode==='online'?'<p class="hint">Online game: night teams of two or more get a private chat, and act only when a majority agrees.</p>':''}
         <div class="rolelabel"><span class="dot mafia"></span>Mafia <b style="margin-left:auto" class="mono">${state.config.mafia}</b></div>
         <div class="rolelabel"><span class="dot doctor"></span>Doctor <b style="margin-left:auto" class="mono">${state.config.doctor}</b></div>
         <div class="rolelabel"><span class="dot detective"></span>Detective <b style="margin-left:auto" class="mono">${state.config.detective}</b></div>
@@ -393,7 +428,102 @@ window.copyRole=(id)=>{
   navigator.clipboard?.writeText(roleMessage(p)).then(()=>toast(`${p.name}'s role copied`),()=>toast('Copy failed'));
 };
 
+/* ------- online night rooms ------- */
+const TEAM = {
+  mafia:     { name:'Mafia',      verb:'Choose who to eliminate' },
+  doctor:    { name:'Doctors',    verb:'Choose who to protect' },
+  detective: { name:'Detectives', verb:'Choose who to investigate' },
+};
+// Draws the night screen once, then updates only the parts that changed, so a
+// new message never wipes what someone is typing. Parts in `fixed` are drawn once.
+function paintNight(who, parts, fixed){
+  const key=`${state.code}|${state.round}|${who}`;
+  let root=document.getElementById('night');
+  if(!root || root.dataset.key!==key){
+    app.innerHTML=`<div id="night">${Object.keys(parts).map(id=>`<div id="part-${id}"></div>`).join('')}</div>`;
+    root=document.getElementById('night'); root.dataset.key=key;
+    fixed=[];
+  }
+  for(const [id,html] of Object.entries(parts)){
+    const el=document.getElementById('part-'+id);
+    if(fixed.includes(id) || el.lastHtml===html) continue;
+    el.innerHTML=html; el.lastHtml=html;
+    el.querySelectorAll('.chat').forEach(c=>{ c.scrollTop=c.scrollHeight; });
+  }
+}
+function chatLines(chat){
+  return chat.map(l=>`<div><b>${state.you && l.from===state.you.id?'You':escapeHtml(l.name)}:</b> ${escapeHtml(l.text)}</div>`).join('');
+}
+function teamPicks(t){
+  const alive=state.roster.filter(p=>p.alive);
+  const mine=t.votes[state.you.id];
+  const status = t.decided
+    ? `<b>Decided: ${nameOf(t.decided)}.</b> You can still change your pick until God resolves the night.`
+    : `<b>Not decided yet.</b> ${t.need} of ${t.members.length} must pick the same person. Without that, your team does nothing tonight.`;
+  return `${roleCard()}
+  <div class="panel mt">
+    <h2 class="sec">Night ${state.round} — ${TEAM[t.role].verb}</h2>
+    <p class="hint">Your team: <b>${t.members.map(id=>id===state.you.id?'You':nameOf(id)).join(', ')}</b></p>
+    <div class="targets mt">${alive.map(p=>{
+      const n=t.members.filter(m=>t.votes[m]===p.id).length;
+      return `<button class="target ${mine===p.id?'chosen':''}" aria-pressed="${mine===p.id}" onclick="nightPick('${t.role}','${p.id}')">
+        <span class="dot ${t.role}"></span>${escapeHtml(p.name)}<span class="cnt">${n||''}</span></button>`; }).join('')}</div>
+    ${voteLines(t.votes)}
+    <p class="hint mt" role="status">${status}</p>
+  </div>`;
+}
+function playerTeamNight(){
+  const t=state.team;
+  paintNight('team-'+t.role, {
+    picks:teamPicks(t),
+    chat:`<div class="panel"><h2 class="sec">Team chat</h2>
+      <p class="hint">Only your living teammates and God can read this. It clears at dawn.</p>
+      <div class="chat mt8" id="chatLog" role="log"></div>
+      <form class="chatform" onsubmit="sendChat(event)">
+        <input id="chatText" type="text" maxlength="300" placeholder="Message your team" aria-label="Message your team" autocomplete="off" />
+        <button class="btn" type="submit">Send</button>
+      </form></div>`,
+    rest:`<div class="panel"><h2 class="sec">The town</h2>${statLine()}${rosterBlock(true)}</div>
+      <div class="panel"><h2 class="sec">Narration</h2>${logBlock()}</div>
+      <div class="row mt"><button class="btn ghost small" onclick="leaveGame()">Leave game</button></div>`,
+  }, ['chat']);
+  const log=document.getElementById('chatLog'), html=chatLines(t.chat);
+  if(log.lastHtml!==html){ log.innerHTML=html; log.lastHtml=html; log.scrollTop=log.scrollHeight; }
+}
+window.sendChat=(e)=>{
+  e.preventDefault();
+  const box=document.getElementById('chatText'), text=box.value.trim();
+  if(!text) return;
+  socket.emit('teamChat',{text},(r)=>{
+    // keep the text if it did not go through; don't clear anything typed since
+    if(!(r&&r.ok)) return toast((r&&r.error)||'Could not send.');
+    if(box.value.trim()===text) box.value='';
+  });
+};
+function hostTeamsNight(){
+  const undecided=state.teams.filter(t=>!t.decided);
+  return `<div class="panel">
+    <h2 class="sec">Night ${state.round} — waking the town</h2>
+    <p class="hint">Each team acts when more than half of its living members pick the same person.</p>
+    <div class="mt">${state.teams.map(t=>{
+      const picked=t.members.filter(m=>t.votes[m]).length;
+      return `<div class="teamrow">
+        <div class="row spread"><div class="rolelabel" style="margin:0"><span class="dot ${t.role}"></span>${TEAM[t.role].name}</div>
+          <span class="hint">${t.decided?`Decided: <b>${nameOf(t.decided)}</b>`:`Undecided, ${picked} of ${t.members.length} picked`}</span></div>
+        ${t.chat.length?`<div class="chat mt8">${chatLines(t.chat)}</div>`:''}
+      </div>`; }).join('')}</div>
+    ${undecided.length
+      ? '<button class="btn ghost mt" onclick="resolveAnyway()">Resolve anyway</button>'
+      : '<button class="btn mt" onclick="resolveNight()">Resolve night → announce dawn</button>'}
+  </div>`;
+}
+window.resolveAnyway=()=>{
+  const names=((state&&state.teams)||[]).filter(t=>!t.decided).map(t=>TEAM[t.role].name).join(' and ');
+  if(confirm(`Not decided: ${names||'none'}. An undecided team does nothing tonight. Resolve the night?`)) socket.emit('resolveNight',{force:true});
+};
+
 function hostNight(){
+  if(state.teams) return hostTeamsNight();
   if(state.mafiaTie) return `<div class="panel">
     <h2 class="sec">Night ${state.round} — mafia vote tied</h2>
     <p class="hint">The mafia could not agree. You make the final decision: who do they strike? The doctor's save still counts.</p>
@@ -482,6 +612,8 @@ function renderPlayer(){
     return;
   }
 
+  if(state.team) return playerTeamNight();
+
   let top = roleCard();
   let mid = '';
   if(state.phase==='night') mid = playerNight();
@@ -523,7 +655,9 @@ function playerNight(){
   const verb = a.type==='mafia'?'Choose who to eliminate'
             : a.type==='doctor'?'Choose who to protect'
             : 'Choose who to investigate';
-  const teamHint = a.type==='mafia'
+  const teamHint = state.mode==='online'
+    ? 'You decide alone tonight. Tap a name; you can change it until the host resolves the night.'
+    : a.type==='mafia'
     ? 'Your team votes as a group — the most-voted target dies. On a tie, God decides. Tap a name to vote; you can change it until the host resolves the night.'
     : a.type==='detective'
     ? "Your team votes as a group — the most-voted target gets investigated (ties broken at random), and every detective sees the result. Tap to lock your vote; you can change it until the host resolves the night."
