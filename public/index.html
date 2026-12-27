@@ -101,6 +101,12 @@
   .target:hover{border-color:var(--accent)}
   .target.chosen{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent) inset}
 
+  /* day voting */
+  .votetimer{font-family:'Space Mono',monospace;font-weight:700;font-size:44px;text-align:center}
+  .target:disabled{cursor:default}
+  .target .cnt{margin-left:auto;font-family:'Space Mono',monospace;font-weight:700}
+  .votes{font-size:14px;line-height:1.8}
+
   /* narration log */
   .log{font-family:'Space Mono',monospace;font-size:13px;line-height:1.7;max-height:230px;overflow:auto}
   .log .line{padding:5px 0;border-bottom:1px dashed var(--line);color:var(--muted)}
@@ -144,6 +150,7 @@ let myRoleReveal = null;       // {role, teammates} from youAre
 let detectiveResult = null;    // {name,isMafia} — the team's shared result for the last resolved night
 let lastNightRound = 0;        // resets per-night UI state when a new night starts
 let joined = false;
+let voteDeadline = 0;          // local time at which day voting closes
 
 // Persists which room/seat this browser holds so it can reclaim it after
 // a dropped connection or a server restart, instead of losing the game.
@@ -187,6 +194,7 @@ socket.on('detectiveResult', (d)=>{
 });
 socket.on('state', (s)=>{
   if (s.phase==='night' && s.round !== lastNightRound) { detectiveResult=null; lastNightRound=s.round; }
+  if (s.voting) voteDeadline = Date.now() + s.voting.msLeft;
   state=s; applyTheme(); render();
 });
 
@@ -284,6 +292,32 @@ function statLine(){
   </div>`;
 }
 
+/* ------- voting blocks ------- */
+const nameOf=(id)=>escapeHtml((state.roster.find(p=>p.id===id)||{}).name||'?');
+function voteLines(votes){
+  const rows=Object.entries(votes);
+  return rows.length ? `<div class="votes mt">${rows.map(([v,t])=>`<div><b>${nameOf(v)}</b> → ${nameOf(t)}</div>`).join('')}</div>`
+    : '<p class="hint mt">No votes yet.</p>';
+}
+function clockText(){
+  const s=Math.max(0,Math.ceil((voteDeadline-Date.now())/1000));
+  return `${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`;
+}
+setInterval(()=>{ const el=document.getElementById('voteTimer'); if(el) el.textContent=clockText(); },250);
+// the live poll; living players get tappable names, everyone else a read-only view
+function pollBlock(canVote){
+  const votes=state.voting.votes;
+  const mine=state.you && votes[state.you.id];
+  const alive=state.roster.filter(p=>p.alive);
+  const count=(id)=>Object.values(votes).filter(t=>t===id).length;
+  return `<div class="votetimer" id="voteTimer" role="timer">${clockText()}</div>
+    <p class="hint center">${Object.keys(votes).length}/${alive.length} voted</p>
+    <div class="targets mt">${alive.map(p=>`<button class="target ${mine===p.id?'chosen':''}" aria-pressed="${mine===p.id}" ${canVote && p.id!==state.you.id?`onclick="dayVote('${p.id}')"`:'disabled'}>
+      ${escapeHtml(p.name)}<span class="cnt">${count(p.id)}</span></button>`).join('')}</div>
+    ${voteLines(votes)}`;
+}
+window.dayVote=(targetId)=>socket.emit('dayVote',{targetId});
+
 /* --------------------------- HOST VIEWS --------------------------- */
 function renderHost(){
   if(state.phase==='lobby') return hostLobby();
@@ -360,6 +394,11 @@ window.copyRole=(id)=>{
 };
 
 function hostNight(){
+  if(state.mafiaTie) return `<div class="panel">
+    <h2 class="sec">Night ${state.round} — mafia vote tied</h2>
+    <p class="hint">The mafia could not agree. You make the final decision: who do they strike? The doctor's save still counts.</p>
+    <div class="targets mt">${state.mafiaTie.map(id=>`<button class="target" onclick="breakTie('${id}')"><span class="dot mafia"></span>${nameOf(id)}</button>`).join('')}</div>
+  </div>`;
   const ns=state.nightStatus||{};
   const chip=(done,total,label)=> total>0?`<span class="tag ${done>=total?'doctor':'villager'}">${label} ${done}/${total}</span>`:'';
   return `<div class="panel">
@@ -378,21 +417,36 @@ function hostDay(){
   const died = state.lastNight;
   const summary = died ? (died.diedName?`Last night <b>${escapeHtml(died.diedName)}</b> was killed.`
               : died.saved?`The doctor saved the target — no one died.`:`No one died last night.`) : '';
+  if(state.voting) return `<div class="panel">
+    <h2 class="sec">Day ${state.round} — voting is open</h2>
+    ${pollBlock(false)}
+    <p class="hint mt">When time runs out, the top-voted player dies and night begins. On a tie, no one dies.</p>
+    <div class="row mt">
+      <button class="btn" onclick="endVoting()">End voting now</button>
+      <button class="btn ghost" onclick="cancelVoting()">Cancel voting</button>
+    </div>
+  </div>`;
+  if(!alive.some(p=>p.id===dayPick)) dayPick=null;
   return `<div class="panel">
     <h2 class="sec">Day ${state.round} — the town decides</h2>
-    <p class="hint">${summary} Run discussion & the poll on <b>WhatsApp</b>, then enter who the town voted out.</p>
-    <div class="mt"><label>Voted out</label>
-      <div class="targets" id="dayTargets">
-        ${alive.map(p=>`<button class="target" onclick="pickDay('${p.id}',this)"><span class="dot villager"></span>${escapeHtml(p.name)}</button>`).join('')}
-        <button class="target" onclick="pickDay('',this)">No elimination</button>
-      </div>
+    <p class="hint">${summary} Let everyone discuss, then open voting. Players get 5 minutes.</p>
+    <button class="btn mt" onclick="startVoting()">Start voting (5 min)</button>
+  </div>
+  <div class="panel">
+    <h2 class="sec">Or enter the result yourself</h2>
+    <div class="targets">
+      ${alive.map(p=>`<button class="target ${dayPick===p.id?'chosen':''}" onclick="pickDay('${p.id}')"><span class="dot villager"></span>${escapeHtml(p.name)}</button>`).join('')}
     </div>
-    <button class="btn mt" id="dayConfirm" onclick="confirmDay()" disabled>Confirm result → next night</button>
+    <button class="btn ghost mt" onclick="confirmDay()" ${dayPick?'':'disabled'}>Confirm voted out → next night</button>
   </div>`;
 }
-let dayPick=undefined;
-window.pickDay=(id,el)=>{ dayPick=id; document.querySelectorAll('#dayTargets .target').forEach(t=>t.classList.remove('chosen')); el.classList.add('chosen'); document.getElementById('dayConfirm').disabled=false; };
-window.confirmDay=()=>{ socket.emit('dayEliminate',{targetId:dayPick||null}); dayPick=undefined; };
+let dayPick=null; // kept outside the DOM so a re-render doesn't lose the host's selection
+window.pickDay=(id)=>{ dayPick=id; render(); };
+window.confirmDay=()=>{ socket.emit('dayEliminate',{targetId:dayPick}); dayPick=null; };
+window.startVoting=()=>{ dayPick=null; socket.emit('startVoting'); };
+window.endVoting=()=>socket.emit('endVoting');
+window.cancelVoting=()=>{ if(confirm('Cancel this vote? All votes are cleared.')) socket.emit('cancelVoting'); };
+window.breakTie=(targetId)=>socket.emit('breakTie',{targetId});
 window.startGame=()=>socket.emit('startGame');
 window.resolveNight=()=>socket.emit('resolveNight');
 window.resetGame=()=>socket.emit('resetGame');
@@ -417,12 +471,13 @@ function renderPlayer(){
   if(state.phase==='lobby') return playerLobby();
   if(state.phase==='over')  return gameOver(false);
 
-  // dead player = spectator with god view
+  // dead player = spectator: follows along, but roles stay secret until the end
   if(state.spectator){
     app.innerHTML=`
       <div class="panel center"><h2 class="sec">You're out — spectating</h2>
-        <p class="hint">You can see everything now. Watch the rest play out; don't tip off the living!</p></div>
-      <div class="panel"><h2 class="sec">Everyone (God view)</h2>${statLine()}${rosterBlock(true)}</div>
+        <p class="hint">Watch the rest play out. Roles stay secret until the game ends.</p></div>
+      ${state.voting?`<div class="panel"><h2 class="sec">Day ${state.round} — voting is open</h2>${pollBlock(false)}</div>`:''}
+      <div class="panel"><h2 class="sec">The town</h2>${statLine()}${rosterBlock(true)}</div>
       <div class="panel"><h2 class="sec">Narration</h2>${logBlock()}</div>`;
     return;
   }
@@ -435,7 +490,7 @@ function renderPlayer(){
   app.innerHTML = `
     ${top}
     ${mid}
-    <div class="panel"><h2 class="sec">The town</h2>${statLine()}${rosterBlock(false)}</div>
+    <div class="panel"><h2 class="sec">The town</h2>${statLine()}${rosterBlock(true)}</div>
     <div class="panel"><h2 class="sec">Narration</h2>${logBlock()}</div>
     <div class="row mt"><button class="btn ghost small" onclick="leaveGame()">Leave game</button></div>`;
 }
@@ -469,7 +524,7 @@ function playerNight(){
             : a.type==='doctor'?'Choose who to protect'
             : 'Choose who to investigate';
   const teamHint = a.type==='mafia'
-    ? 'Your team votes as a group — the most-voted target dies (ties broken at random). Tap to lock your vote; you can change it until the host resolves the night.'
+    ? 'Your team votes as a group — the most-voted target dies. On a tie, God decides. Tap a name to vote; you can change it until the host resolves the night.'
     : a.type==='detective'
     ? "Your team votes as a group — the most-voted target gets investigated (ties broken at random), and every detective sees the result. Tap to lock your vote; you can change it until the host resolves the night."
     : 'Your team votes as a group — the most-voted target is protected (ties broken at random). Tap to lock your vote; you can change it until the host resolves the night.';
@@ -480,6 +535,7 @@ function playerNight(){
         <span class="dot ${a.type}"></span>${escapeHtml(p.name)}</button>`).join('')}
     </div>
     <p class="hint mt8">${teamHint}</p>
+    ${state.mafiaVotes?`<h2 class="sec mt">Mafia votes</h2>${voteLines(state.mafiaVotes)}`:''}
   </div>`;
 }
 window.nightPick=(type,targetId)=>socket.emit('nightAction',{type,targetId});
@@ -492,9 +548,14 @@ function playerDay(){
     ? `<div class="panel mt"><h2 class="sec">Your team's investigation</h2>
         <p class="hint">${escapeHtml(detectiveResult.name)} is <b>${detectiveResult.isMafia?'MAFIA':'NOT mafia'}</b>.</p></div>`
     : '';
+  if(state.voting) return `<div class="panel">
+    <h2 class="sec">Day ${state.round} — vote someone out</h2>
+    ${pollBlock(true)}
+    <p class="hint mt">Tap one name. Tap another to move your vote. You can't vote for yourself. Everyone can see it. Most votes dies; on a tie, no one does.</p>
+  </div>${investigation}`;
   return `<div class="panel center">
     <h2 class="sec">Day ${state.round}</h2>
-    <p class="hint">${summary}<br>Head to <b>WhatsApp</b> to discuss and vote. The host will enter the result and move us to night.</p>
+    <p class="hint">${summary}<br>Head to <b>WhatsApp</b> to discuss. Voting opens here when the host starts it.</p>
   </div>${investigation}`;
 }
 

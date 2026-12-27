@@ -24,13 +24,15 @@ const PORT = process.env.PORT || 3000;
 // In a container there is no such proxy inside the netns, so HOST=0.0.0.0
 // lets the tunnel container reach it over the docker network.
 const HOST = process.env.HOST || '127.0.0.1';
+// how long day voting stays open once the host starts it
+const VOTE_MS = Number(process.env.VOTE_MS) || 5 * 60 * 1000;
 
 /* ----------------------------- state ------------------------------ */
 // rooms are kept in memory for speed, but mirrored to disk so a server
 // restart (crash, deploy, reboot) doesn't wipe an in-progress game.
 // Players reconnect via a persistent token (see rejoinRoom) rather than
 // their socket id, which changes every time they reconnect.
-const DATA_DIR = path.join(__dirname, 'data');
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DATA_FILE = path.join(DATA_DIR, 'rooms.json');
 
 // A room written by an older build can be missing fields this build expects
@@ -47,6 +49,7 @@ function normalizeNight(night) {
     mafiaVotes: night.mafiaVotes || {},
     doctorVotes,
     detectiveVotes: night.detectiveVotes || night.investigations || {},
+    mafiaTie: night.mafiaTie || null,
   };
 }
 
@@ -122,9 +125,9 @@ function aliveOf(room, role) {
 }
 
 /* ------------------------- view building -------------------------- */
-// A "spectator" (host or dead player) sees everything, including roles.
-// A living player sees names + alive status + their own role only
-// (mafia additionally see their fellow mafia).
+// The host always sees every role; everyone does once the game is over.
+// Until then a player sees only their own role, plus their teammates' while
+// alive. Dead players get no extra roles, so they have nothing to leak.
 function buildView(room, socketId) {
   const me = room.players[socketId];
   const isHost = socketId === room.hostId;
@@ -133,7 +136,8 @@ function buildView(room, socketId) {
 
   const roster = playersArr(room).map((p) => {
     const showRole =
-      spectator ||
+      isHost ||
+      room.phase === 'over' ||
       (me && p.id === me.id) ||
       // teammates recognize each other — mafia know their fellow mafia,
       // detectives know their fellow detectives
@@ -177,6 +181,11 @@ function buildView(room, socketId) {
     }
   }
 
+  // Living mafia see each other's current picks so they can agree on a target.
+  const mafiaVotes = me && me.alive && me.role === ROLE.MAFIA && room.phase === 'night'
+    ? room.night?.mafiaVotes || {}
+    : null;
+
   return {
     code: room.code,
     phase: room.phase,
@@ -194,6 +203,14 @@ function buildView(room, socketId) {
     },
     nightStatus,
     myAction,
+    mafiaVotes,
+    // tied targets waiting for God's decision — host only
+    mafiaTie: isHost && room.phase === 'night' ? room.night?.mafiaTie || null : null,
+    // day votes are public: everyone sees who is voting for whom.
+    // msLeft, not a timestamp, so a phone with a wrong clock still counts down right.
+    voting: room.voting
+      ? { msLeft: Math.max(0, room.voting.endsAt - Date.now()), votes: room.voting.votes }
+      : null,
     narration: room.narration.slice(-30),
     lastNight: room.lastNight, // summary of what happened at the most recent resolution
   };
@@ -235,31 +252,43 @@ function assignRoles(room) {
 }
 
 function startNight(room) {
+  stopVoting(room);
   room.phase = 'night';
   room.round += 1;
-  room.night = { mafiaVotes: {}, doctorVotes: {}, detectiveVotes: {} };
+  room.night = { mafiaVotes: {}, doctorVotes: {}, detectiveVotes: {}, mafiaTie: null };
   room.lastNight = null;
   narrate(room, `Night ${room.round} falls. The town is asleep.`);
   pushState(room);
 }
 
-// Resolves a team's night votes down to one target: most-voted wins,
-// ties broken at random. Used identically for the mafia kill and the
-// detective investigation — both are one shared decision per team, per night.
-function majorityPick(votes) {
+// Every target sharing the highest vote count: [] = no votes, 2+ = a tie.
+function topTargets(votes) {
   const tally = {};
   for (const t of Object.values(votes)) tally[t] = (tally[t] || 0) + 1;
   const top = Object.entries(tally).sort((a, b) => b[1] - a[1]);
-  if (!top.length) return null;
+  if (!top.length) return [];
   const best = top[0][1];
-  const tied = top.filter(([, c]) => c === best).map(([id]) => id);
-  return tied[Math.floor(Math.random() * tied.length)];
+  return top.filter(([, c]) => c === best).map(([id]) => id);
 }
 
-function resolveNight(room) {
+// Doctor and detective teams: most-voted wins, ties broken at random.
+function majorityPick(votes) {
+  const tied = topTargets(votes);
+  return tied.length ? tied[Math.floor(Math.random() * tied.length)] : null;
+}
+
+// A tied mafia vote is not resolved here: the night pauses until the host
+// picks one of the tied names (see 'breakTie'), which arrives as godPick.
+function resolveNight(room, godPick) {
   const n = room.night;
 
-  const killId = majorityPick(n.mafiaVotes);
+  const targets = topTargets(n.mafiaVotes);
+  if (targets.length > 1 && !godPick) {
+    n.mafiaTie = targets;
+    pushState(room);
+    return;
+  }
+  const killId = godPick || targets[0] || null;
   // the doctors' one shared save — same majority + random tiebreak as the
   // kill, so two doctors disagreeing no longer means "whoever clicked last"
   const saveId = majorityPick(n.doctorVotes);
@@ -303,8 +332,48 @@ function resolveNight(room) {
 
 function startDay(room) {
   room.phase = 'day';
-  narrate(room, `Day ${room.round}: discuss and vote on WhatsApp. The host will enter the result.`);
+  narrate(room, `Day ${room.round}: discuss on WhatsApp. Voting opens when the host starts it.`);
   pushState(room);
+}
+
+/* --------------------------- day voting --------------------------- */
+// room.voting = { endsAt, votes: { voterId: targetId } } while voting is open.
+// Timer handles can't be serialized, so they live outside the room; endsAt is
+// saved with it, which lets a restart re-arm the timer.
+const voteTimers = {}; // code -> timeout
+
+function armVoteTimer(room) {
+  clearTimeout(voteTimers[room.code]);
+  voteTimers[room.code] = setTimeout(() => closeVoting(room), Math.max(0, room.voting.endsAt - Date.now()));
+}
+
+function stopVoting(room) {
+  clearTimeout(voteTimers[room.code]);
+  delete voteTimers[room.code];
+  room.voting = null;
+}
+
+function closeVoting(room) {
+  if (!room.voting) return; // already closed by the host or the timer
+  const { votes } = room.voting;
+  stopVoting(room);
+  const cast = Object.entries(votes).map(([v, t]) => `${room.players[v].name} → ${room.players[t].name}`);
+  narrate(room, cast.length ? `Votes: ${cast.join(', ')}.` : 'Nobody voted.');
+  const top = topTargets(votes);
+  dayEliminate(room, top.length === 1 ? top[0] : null); // tie or no votes: nobody dies
+}
+
+// Votes are keyed by socket id, which changes on reconnect. Move the player's
+// own votes and every vote against them to the new id, or they could vote
+// twice and a kill aimed at them would silently miss.
+function remapVotes(room, oldId, newId) {
+  const swap = (id) => (id === oldId ? newId : id);
+  const remap = (votes) => Object.fromEntries(Object.entries(votes).map(([v, t]) => [swap(v), swap(t)]));
+  if (room.voting) room.voting.votes = remap(room.voting.votes);
+  if (room.night) {
+    for (const k of ['mafiaVotes', 'doctorVotes', 'detectiveVotes']) room.night[k] = remap(room.night[k]);
+    if (room.night.mafiaTie) room.night.mafiaTie = room.night.mafiaTie.map(swap);
+  }
 }
 
 function dayEliminate(room, targetId) {
@@ -422,6 +491,7 @@ io.on('connection', (socket) => {
     player.id = socket.id;
     player.connected = true;
     room.players[socket.id] = player;
+    remapVotes(room, oldId, socket.id);
     room.order = room.order.map((id) => (id === oldId ? socket.id : id));
     if (room.hostId === oldId) room.hostId = socket.id;
 
@@ -449,7 +519,7 @@ io.on('connection', (socket) => {
 
   socket.on('nightAction', ({ type, targetId }) => {
     const room = rooms[socket.data.roomCode];
-    if (!room || room.phase !== 'night') return;
+    if (!room || room.phase !== 'night' || room.night.mafiaTie) return;
     const me = room.players[socket.id];
     if (!me || !me.alive || me.role !== type) return;
     const target = room.players[targetId];
@@ -474,15 +544,60 @@ io.on('connection', (socket) => {
     resolveNight(room);
   });
 
-  socket.on('dayEliminate', ({ targetId }) => {
+  // Mafia vote was tied: God makes the final call, from the tied names only.
+  socket.on('breakTie', ({ targetId } = {}) => {
     const room = rooms[socket.data.roomCode];
-    if (!room || socket.id !== room.hostId || room.phase !== 'day') return;
-    dayEliminate(room, targetId || null);
+    if (!room || socket.id !== room.hostId || room.phase !== 'night') return;
+    if (!room.night.mafiaTie?.includes(targetId)) return;
+    resolveNight(room, targetId);
+  });
+
+  socket.on('startVoting', () => {
+    const room = rooms[socket.data.roomCode];
+    if (!room || socket.id !== room.hostId || room.phase !== 'day' || room.voting) return;
+    room.voting = { endsAt: Date.now() + VOTE_MS, votes: {} };
+    armVoteTimer(room);
+    narrate(room, 'Voting is open.');
+    pushState(room);
+  });
+
+  // One active vote per player: voting again moves it.
+  socket.on('dayVote', ({ targetId } = {}) => {
+    const room = rooms[socket.data.roomCode];
+    if (!room || !room.voting || Date.now() >= room.voting.endsAt) return;
+    const me = room.players[socket.id];
+    const target = room.players[targetId];
+    if (!me || !me.alive || !target || !target.alive || target === me) return; // no self-votes
+    room.voting.votes[me.id] = targetId;
+    pushState(room);
+  });
+
+  socket.on('endVoting', () => {
+    const room = rooms[socket.data.roomCode];
+    if (!room || socket.id !== room.hostId) return;
+    closeVoting(room);
+  });
+
+  socket.on('cancelVoting', () => {
+    const room = rooms[socket.data.roomCode];
+    if (!room || socket.id !== room.hostId || !room.voting) return;
+    stopVoting(room);
+    narrate(room, 'The host cancelled the vote. Back to discussion.');
+    pushState(room);
+  });
+
+  // Manual fallback for a vote held outside the app.
+  socket.on('dayEliminate', ({ targetId } = {}) => {
+    const room = rooms[socket.data.roomCode];
+    if (!room || socket.id !== room.hostId || room.phase !== 'day' || room.voting) return;
+    if (!room.players[targetId]?.alive) return;
+    dayEliminate(room, targetId);
   });
 
   socket.on('resetGame', () => {
     const room = rooms[socket.data.roomCode];
     if (!room || socket.id !== room.hostId) return;
+    stopVoting(room);
     for (const p of playersArr(room)) {
       p.role = null;
       p.alive = true;
@@ -501,6 +616,7 @@ io.on('connection', (socket) => {
   socket.on('newGame', () => {
     const room = rooms[socket.data.roomCode];
     if (!room || socket.id !== room.hostId) return;
+    stopVoting(room);
     for (const p of playersArr(room)) {
       p.role = null;
       p.alive = true;
@@ -564,6 +680,7 @@ io.on('connection', (socket) => {
   socket.on('endGame', () => {
     const room = rooms[socket.data.roomCode];
     if (!room || socket.id !== room.hostId) return;
+    stopVoting(room);
     io.to(room.code).emit('gameEnded');
     delete rooms[room.code];
     saveRooms();
@@ -594,6 +711,9 @@ io.on('connection', (socket) => {
     }
   });
 });
+
+// resume votes that were open when the previous process stopped
+for (const room of Object.values(rooms)) if (room.voting) armVoteTimer(room);
 
 server.listen(PORT, HOST, () => {
   console.log(`Mafia God server running on http://${HOST}:${PORT}`);
