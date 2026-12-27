@@ -2,7 +2,7 @@
 
 A self-hostable Mafia / Werewolf moderator. The **server is "God"**: it deals secret
 roles, runs the night phase, and resolves kills, saves, and investigations. Day-time
-discussion and voting happen on **WhatsApp**; the host types the verdict into the console.
+discussion happens on **WhatsApp**; voting happens in the app, on a 5-minute timer.
 
 - **Host screen** = the God console (sees every role, drives the game).
 - **Player screen** = their secret role + private night actions.
@@ -104,8 +104,12 @@ Keep the app itself running with pm2 (same as Option A).
 3. Friends open the site → **Join a game** → code + name.
 4. When everyone's in, hit **Deal roles & begin night**.
 5. Each night the app privately collects mafia/doctor/detective actions; you hit
-   **Resolve night** and it announces who died.
-6. Everyone discusses + votes on **WhatsApp**; you enter who was voted out.
+   **Resolve night** and it announces who died. If the mafia vote is tied, you pick
+   the victim from the tied names.
+6. Everyone discusses on **WhatsApp**, then you hit **Start voting**. Players have
+   5 minutes and can see each other's votes. The top-voted player dies and the next
+   night begins; on a tie, or with no votes, no one dies. You can end voting early,
+   cancel it, or enter a result by hand.
 7. Repeat until the app declares Town or Mafia the winner.
 
 ---
@@ -129,4 +133,5 @@ Numbers are only ever visible to the host and are never sent to other players.
 - Rooms live in memory — if the server restarts, in-progress rooms are gone.
 - The host leaving closes the room. (Players dropping mid-game stay in.)
 - Change the port with `PORT=8080 npm start`.
-- v2 ideas (not built yet): in-app chat, per-phase timers, reconnect, more roles.
+- Run the tests with `npm test`.
+- v2 ideas (not built yet): in-app chat, more roles.
