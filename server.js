@@ -250,12 +250,18 @@ function buildView(room, socketId) {
   };
 }
 
+// A seat outlives its player: someone who left mid-game can already be in
+// another room on the same socket. Only send to sockets still in this room.
+function sendTo(room, id, event, data) {
+  if (io.sockets.sockets.get(id)?.data.roomCode === room.code) io.to(id).emit(event, data);
+}
+
 function pushState(room) {
   // send a tailored view to every connected socket in the room
   const ids = [room.hostId, ...room.order];
   for (const id of ids) {
     if (!id) continue;
-    io.to(id).emit('state', buildView(room, id));
+    sendTo(room, id, 'state', buildView(room, id));
   }
   saveRooms();
 }
@@ -264,7 +270,7 @@ function pushState(room) {
 // reacts when a night team is busy.
 function pushTeam(room, role) {
   for (const id of [room.hostId, ...aliveOf(room, role).map((p) => p.id)]) {
-    io.to(id).emit('state', buildView(room, id));
+    sendTo(room, id, 'state', buildView(room, id));
   }
   saveRooms();
 }
@@ -290,7 +296,7 @@ function assignRoles(room) {
 
   // tell each player their role privately; mafia and detectives also learn their team
   for (const p of players) {
-    io.to(p.id).emit('youAre', { role: p.role, teammates: teammatesOf(room, p) });
+    sendTo(room, p.id, 'youAre', { role: p.role, teammates: teammatesOf(room, p) });
   }
 }
 
@@ -365,7 +371,7 @@ function resolveNight(room, godPick) {
     if (target) {
       const result = { name: target.name, isMafia: target.role === ROLE.MAFIA };
       for (const p of alivePlayers(room)) {
-        if (p.role === ROLE.DETECTIVE) io.to(p.id).emit('detectiveResult', result);
+        if (p.role === ROLE.DETECTIVE) sendTo(room, p.id, 'detectiveResult', result);
       }
     }
   }
@@ -463,7 +469,29 @@ function checkWin(room) {
 io.on('connection', (socket) => {
   socket.data.roomCode = null;
 
-  socket.on('createRoom', ({ config, mode }, cb) => {
+  // Browsers can send anything, and an uncaught error here would stop the
+  // server for every room. Handlers always get an object and a callable ack,
+  // and one that still fails is logged and refused.
+  const on = (event, handler) => socket.on(event, (...args) => {
+    const last = args[args.length - 1];
+    const ack = typeof last === 'function' ? last : () => {};
+    const payload = args[0] && typeof args[0] === 'object' ? args[0] : {};
+    try {
+      handler(payload, ack);
+    } catch (err) {
+      console.error(`Bad "${event}" message ignored:`, err);
+      ack({ ok: false, error: 'Something went wrong. Try again.' });
+    }
+  });
+
+  // A socket is in one room at a time, so an old room's broadcasts stop here.
+  const enterRoom = (code) => {
+    if (socket.data.roomCode && socket.data.roomCode !== code) socket.leave(socket.data.roomCode);
+    socket.data.roomCode = code;
+    socket.join(code);
+  };
+
+  on('createRoom', ({ config, mode }, cb) => {
     const clean = {
       mafia: Math.max(1, Math.min(10, parseInt(config?.mafia) || 1)),
       doctor: Math.max(0, Math.min(10, parseInt(config?.doctor) || 0)),
@@ -485,32 +513,38 @@ io.on('connection', (socket) => {
       narration: [{ t: Date.now(), text: 'Room created. Waiting for players to join.' }],
       winner: null,
     };
-    socket.data.roomCode = code;
-    socket.join(code);
+    enterRoom(code);
     cb && cb({ ok: true, code, hostToken: rooms[code].hostToken });
     pushState(rooms[code]);
   });
 
-  socket.on('joinRoom', ({ code, name, phone }, cb) => {
-    code = (code || '').toUpperCase().trim();
+  on('joinRoom', ({ code, name, phone }, cb) => {
+    code = String(code || '').toUpperCase().trim();
     const room = rooms[code];
     if (!room) return cb && cb({ ok: false, error: 'No room with that code.' });
     if (room.phase !== 'lobby') return cb && cb({ ok: false, error: 'That game has already started.' });
-    name = (name || '').trim().slice(0, 20) || 'Player';
-    room.players[socket.id] = {
-      id: socket.id,
-      token: crypto.randomUUID(), // lets this player's browser reclaim their seat after a reconnect
-      name,
-      phone: normalizePhone(phone),
-      role: null,
-      alive: true,
-      connected: true,
-      isHost: false,
-    };
-    room.order.push(socket.id);
-    socket.data.roomCode = code;
-    socket.join(code);
-    narrate(room, `${name} joined.`);
+    name = String(name || '').trim().slice(0, 20) || 'Player';
+    // one seat per phone: a double tap on Join, or coming back after leaving,
+    // takes the seat this phone already has instead of adding a second player
+    const seat = room.players[socket.id];
+    const returning = seat && !seat.connected;
+    if (seat) {
+      Object.assign(seat, { name, phone: normalizePhone(phone), connected: true });
+    } else {
+      room.players[socket.id] = {
+        id: socket.id,
+        token: crypto.randomUUID(), // lets this player's browser reclaim their seat after a reconnect
+        name,
+        phone: normalizePhone(phone),
+        role: null,
+        alive: true,
+        connected: true,
+        isHost: false,
+      };
+      room.order.push(socket.id);
+    }
+    enterRoom(code);
+    if (!seat || returning) narrate(room, `${name} joined.`);
     cb && cb({ ok: true, code, token: room.players[socket.id].token });
     pushState(room);
   });
@@ -518,16 +552,15 @@ io.on('connection', (socket) => {
   // Reclaims a seat after a reconnect — a dropped connection, a page
   // refresh, or the server itself having restarted. The old socket id
   // is dead either way; the token is what proves who this browser is.
-  socket.on('rejoinRoom', ({ code, token, isHost }, cb) => {
-    code = (code || '').toUpperCase().trim();
+  on('rejoinRoom', ({ code, token, isHost }, cb) => {
+    code = String(code || '').toUpperCase().trim();
     const room = rooms[code];
     if (!room) return cb && cb({ ok: false, error: 'Room no longer exists.' });
 
     if (isHost) {
       if (!token || token !== room.hostToken) return cb && cb({ ok: false, error: 'Invalid host session.' });
       room.hostId = socket.id;
-      socket.data.roomCode = code;
-      socket.join(code);
+      enterRoom(code);
       cb && cb({ ok: true, code });
       pushState(room);
       return;
@@ -545,8 +578,7 @@ io.on('connection', (socket) => {
     room.order = room.order.map((id) => (id === oldId ? socket.id : id));
     if (room.hostId === oldId) room.hostId = socket.id;
 
-    socket.data.roomCode = code;
-    socket.join(code);
+    enterRoom(code);
     cb && cb({ ok: true, code });
 
     if (player.role) {
@@ -555,7 +587,7 @@ io.on('connection', (socket) => {
     pushState(room);
   });
 
-  socket.on('startGame', () => {
+  on('startGame', () => {
     const room = rooms[socket.data.roomCode];
     if (!room || socket.id !== room.hostId || room.phase !== 'lobby') return;
     const total = room.order.length;
@@ -567,7 +599,7 @@ io.on('connection', (socket) => {
     startNight(room);
   });
 
-  socket.on('nightAction', ({ type, targetId }) => {
+  on('nightAction', ({ type, targetId }) => {
     const room = rooms[socket.data.roomCode];
     if (!room || room.phase !== 'night' || room.night.mafiaTie) return;
     const me = room.players[socket.id];
@@ -590,8 +622,7 @@ io.on('connection', (socket) => {
   });
 
   // Online mode: private chat for a night team with 2+ living members.
-  socket.on('teamChat', (msg, cb) => {
-    const reply = typeof cb === 'function' ? cb : () => {};
+  on('teamChat', (msg, reply) => {
     const room = rooms[socket.data.roomCode];
     const me = room?.players[socket.id];
     if (!room || !isOnline(room) || room.phase !== 'night' || !me?.alive || !isTeamRole(me.role)
@@ -607,7 +638,7 @@ io.on('connection', (socket) => {
     pushTeam(room, me.role);
   });
 
-  socket.on('resolveNight', (opts) => {
+  on('resolveNight', (opts) => {
     const room = rooms[socket.data.roomCode];
     if (!room || socket.id !== room.hostId || room.phase !== 'night') return;
     // someone may have changed their pick just as the host pressed the button
@@ -618,14 +649,14 @@ io.on('connection', (socket) => {
   });
 
   // Mafia vote was tied: God makes the final call, from the tied names only.
-  socket.on('breakTie', ({ targetId } = {}) => {
+  on('breakTie', ({ targetId } = {}) => {
     const room = rooms[socket.data.roomCode];
     if (!room || socket.id !== room.hostId || room.phase !== 'night') return;
     if (!room.night.mafiaTie?.includes(targetId)) return;
     resolveNight(room, targetId);
   });
 
-  socket.on('startVoting', () => {
+  on('startVoting', () => {
     const room = rooms[socket.data.roomCode];
     if (!room || socket.id !== room.hostId || room.phase !== 'day' || room.voting) return;
     room.voting = { endsAt: Date.now() + VOTE_MS, votes: {} };
@@ -635,7 +666,7 @@ io.on('connection', (socket) => {
   });
 
   // One active vote per player: voting again moves it.
-  socket.on('dayVote', ({ targetId } = {}) => {
+  on('dayVote', ({ targetId } = {}) => {
     const room = rooms[socket.data.roomCode];
     if (!room || !room.voting || Date.now() >= room.voting.endsAt) return;
     const me = room.players[socket.id];
@@ -645,13 +676,13 @@ io.on('connection', (socket) => {
     pushState(room);
   });
 
-  socket.on('endVoting', () => {
+  on('endVoting', () => {
     const room = rooms[socket.data.roomCode];
     if (!room || socket.id !== room.hostId) return;
     closeVoting(room);
   });
 
-  socket.on('cancelVoting', () => {
+  on('cancelVoting', () => {
     const room = rooms[socket.data.roomCode];
     if (!room || socket.id !== room.hostId || !room.voting) return;
     stopVoting(room);
@@ -660,14 +691,14 @@ io.on('connection', (socket) => {
   });
 
   // Manual fallback for a vote held outside the app.
-  socket.on('dayEliminate', ({ targetId } = {}) => {
+  on('dayEliminate', ({ targetId } = {}) => {
     const room = rooms[socket.data.roomCode];
     if (!room || socket.id !== room.hostId || room.phase !== 'day' || room.voting) return;
     if (!room.players[targetId]?.alive) return;
     dayEliminate(room, targetId);
   });
 
-  socket.on('resetGame', () => {
+  on('resetGame', () => {
     const room = rooms[socket.data.roomCode];
     if (!room || socket.id !== room.hostId) return;
     stopVoting(room);
@@ -686,7 +717,7 @@ io.on('connection', (socket) => {
 
   // Same players, freshly shuffled roles — skips the lobby entirely if the
   // room still has enough players for the current role config.
-  socket.on('newGame', () => {
+  on('newGame', () => {
     const room = rooms[socket.data.roomCode];
     if (!room || socket.id !== room.hostId) return;
     stopVoting(room);
@@ -717,7 +748,7 @@ io.on('connection', (socket) => {
   // intentional leave (or a host removal) releases the seat; a network blip
   // always holds it. In-game leavers keep their seat so the role balance and
   // win condition stay intact; they simply stop rejoining.
-  socket.on('leaveRoom', (_payload, cb) => {
+  on('leaveRoom', (_payload, cb) => {
     const room = rooms[socket.data.roomCode];
     if (!room) return cb && cb({ ok: true });
     const p = room.players[socket.id];
@@ -737,20 +768,20 @@ io.on('connection', (socket) => {
 
   // Host clears out a no-show before dealing roles. Lobby-only: once roles
   // are dealt, removing someone would corrupt the role balance mid-game.
-  socket.on('removePlayer', ({ targetId }) => {
+  on('removePlayer', ({ targetId }) => {
     const room = rooms[socket.data.roomCode];
     if (!room || socket.id !== room.hostId || room.phase !== 'lobby') return;
     const p = room.players[targetId];
     if (!p) return;
     delete room.players[targetId];
     room.order = room.order.filter((id) => id !== targetId);
-    io.to(targetId).emit('removed');
+    sendTo(room, targetId, 'removed');
     narrate(room, `${p.name} was removed from the lobby by the host.`);
     pushState(room);
   });
 
   // The host explicitly closing the room, instead of waiting on a timeout.
-  socket.on('endGame', () => {
+  on('endGame', () => {
     const room = rooms[socket.data.roomCode];
     if (!room || socket.id !== room.hostId) return;
     stopVoting(room);
@@ -759,7 +790,7 @@ io.on('connection', (socket) => {
     saveRooms();
   });
 
-  socket.on('disconnect', () => {
+  on('disconnect', () => {
     const room = rooms[socket.data.roomCode];
     if (!room) return;
     if (socket.id === room.hostId) {
