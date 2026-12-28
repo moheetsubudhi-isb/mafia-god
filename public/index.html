@@ -161,8 +161,6 @@ const toastEl = document.getElementById('toast');
 
 let state = null;              // latest server view
 let myRoleReveal = null;       // {role, teammates} from youAre
-let detectiveResult = null;    // {name,isMafia} — the team's shared result for the last resolved night
-let lastNightRound = 0;        // resets per-night UI state when a new night starts
 let joined = false;
 let voteDeadline = 0;          // local time at which day voting closes
 
@@ -198,16 +196,13 @@ const ROLE_DESC = {
 function toast(msg){ toastEl.textContent=msg; toastEl.classList.add('show'); setTimeout(()=>toastEl.classList.remove('show'),2600); }
 
 socket.on('toast', toast);
-socket.on('gameEnded', () => { clearSession(); state=null; joined=false; myRoleReveal=null; detectiveResult=null; toast('Game ended.'); render(); });
-socket.on('removed', () => { clearSession(); state=null; joined=false; myRoleReveal=null; detectiveResult=null; toast('The host removed you from the lobby.'); render(); });
+socket.on('gameEnded', () => { clearSession(); state=null; joined=false; myRoleReveal=null; toast('Game ended.'); render(); });
+socket.on('removed', () => { clearSession(); state=null; joined=false; myRoleReveal=null; toast('The host removed you from the lobby.'); render(); });
 socket.on('youAre', (d)=>{ myRoleReveal=d; render(); });
 socket.on('detectiveResult', (d)=>{
-  detectiveResult = d;
   toast(`${d.name} is ${d.isMafia ? 'MAFIA' : 'NOT mafia'}`);
-  render();
 });
 socket.on('state', (s)=>{
-  if (s.phase==='night' && s.round !== lastNightRound) { detectiveResult=null; lastNightRound=s.round; }
   if (s.voting) voteDeadline = Date.now() + s.voting.msLeft;
   state=s; applyTheme(); render();
 });
@@ -592,7 +587,7 @@ window.removePlayer=(id)=>{
 window.leaveGame=()=>{
   if(!confirm('Leave this game? You can then join a different room.')) return;
   socket.emit('leaveRoom',{},()=>{
-    clearSession(); state=null; joined=false; myRoleReveal=null; detectiveResult=null;
+    clearSession(); state=null; joined=false; myRoleReveal=null;
     toast('You left the game.'); render();
   });
 };
@@ -610,7 +605,8 @@ function renderPlayer(){
         <p class="hint">Watch the rest play out. Roles stay secret until the game ends.</p></div>
       ${state.voting?`<div class="panel"><h2 class="sec">Day ${state.round} — voting is open</h2>${pollBlock(false)}</div>`:''}
       <div class="panel"><h2 class="sec">The town</h2>${statLine()}${rosterBlock(true)}</div>
-      <div class="panel"><h2 class="sec">Narration</h2>${logBlock()}</div>`;
+      <div class="panel"><h2 class="sec">Narration</h2>${logBlock()}</div>
+      <div class="row mt"><button class="btn ghost small" onclick="leaveGame()">Leave game</button></div>`;
     return;
   }
 
@@ -680,9 +676,10 @@ function playerDay(){
   const died=state.lastNight;
   const summary = died ? (died.diedName?`<b>${escapeHtml(died.diedName)}</b> was killed last night.`
               : died.saved?`The doctor saved the target — no one died.`:`No one died last night.`) : '';
-  const investigation = (state.you.role==='detective' && detectiveResult)
+  const found = state.investigation;
+  const investigation = found
     ? `<div class="panel mt"><h2 class="sec">Your team's investigation</h2>
-        <p class="hint">${escapeHtml(detectiveResult.name)} is <b>${detectiveResult.isMafia?'MAFIA':'NOT mafia'}</b>.</p></div>`
+        <p class="hint">${escapeHtml(found.name)} is <b>${found.isMafia?'MAFIA':'NOT mafia'}</b>.</p></div>`
     : '';
   if(state.voting) return `<div class="panel">
     <h2 class="sec">Day ${state.round} — vote someone out</h2>
@@ -702,7 +699,8 @@ function gameOver(isHost){
     <div class="banner ${w}"><div>and the winner is</div><div class="big">${w==='town'?'The Town':'The Mafia'}</div></div>
     <div class="panel mt"><h2 class="sec">Final roles</h2>${rosterBlock(true)}</div>
     <div class="panel"><h2 class="sec">How it played out</h2>${logBlock()}</div>
-    ${isHost?`<div class="row mt"><button class="btn" onclick="newGame()">Play again (new roles)</button> <button class="btn ghost" onclick="endGame()">End game</button></div>`:`<p class="hint mt center">Thanks for playing — the host can start another round.</p>`}
+    ${isHost?`<div class="row mt"><button class="btn" onclick="newGame()">Play again (new roles)</button> <button class="btn ghost" onclick="endGame()">End game</button></div>`:`<p class="hint mt center">Thanks for playing — the host can start another round.</p>
+      <div class="row mt" style="justify-content:center"><button class="btn ghost small" onclick="leaveGame()">Leave game</button></div>`}
   `;
 }
 
