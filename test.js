@@ -265,6 +265,59 @@ const tests = {
     await send(g.host, 'resolveNight', { force: true });
     assert(!isAlive(g, t1)); assert.equal(split, null, '1 of 2 is not a majority');
   },
+  async 'malformed messages never stop the server'() {
+    const events = ['createRoom', 'joinRoom', 'rejoinRoom', 'startGame', 'nightAction', 'teamChat', 'resolveNight', 'breakTie',
+      'startVoting', 'dayVote', 'endVoting', 'cancelVoting', 'dayEliminate', 'removePlayer', 'leaveRoom', 'resetGame', 'newGame', 'error'];
+    const bad = { toString: 1 }; // throws when used as text
+    // every event, in every phase, from the host and from a player
+    const abuse = async (online, stage, asHost, ev) => {
+      const host = await connect();
+      const { code } = await ask(host, 'createRoom', { config: { mafia: 1, doctor: 0, detective: 0 }, mode: online });
+      const ps = [];
+      for (let i = 0; i < 4; i++) { const s = await connect(); await ask(s, 'joinRoom', { code, name: `P${i}` }); ps.push(s); }
+      if (stage !== 'lobby') host.emit('startGame');
+      if (stage === 'day' || stage === 'voting') host.emit('resolveNight', { force: true });
+      if (stage === 'voting') host.emit('startVoting');
+      const s = asHost ? host : ps[0];
+      for (const p of [undefined, null, 5, 'x', [], [null], { code: 5, config: 5, targetId: 5 }, { code: bad, targetId: bad, config: { mafia: bad }, text: bad },
+        { code, name: bad, phone: bad }, { code, name: 5, token: bad }]) s.emit(ev, p);
+      s.emit(ev); s.emit(ev, null, 'not a function');
+      for (const x of [host, ...ps]) { await ask(x, 'rejoinRoom', { code: '----' }); x.disconnect(); open.delete(x); }
+    };
+    for (const ev of events) {
+      await Promise.all([undefined, 'online'].flatMap((m) => ['lobby', 'night', 'day', 'voting'].flatMap((stage) =>
+        [true, false].map((asHost) => abuse(m, stage, asHost, ev)))));
+    }
+    assert.equal(proc.exitCode, null);
+    const s = await connect();
+    assert.equal((await ask(s, 'joinRoom', { code: { toString: 1 } })).ok, false, 'a bad request still gets an answer');
+  },
+  async 'after moving to another room, the old room is silent'() {
+    const g = await game(6, { mafia: 1, doctor: 0, detective: 1 });
+    const other = await connect();
+    const { code } = await ask(other, 'createRoom', { config: { mafia: 1, doctor: 0, detective: 0 } });
+    const [x] = g.by('detective');
+    await send(x, 'nightAction', { type: 'detective', targetId: g.by('mafia')[0].id });
+    await ask(x, 'leaveRoom', {});
+    const heard = [];
+    x.onAny((ev, d) => heard.push([ev, d?.code]));
+    await toDay(g);
+    assert.deepEqual(heard, [], 'nothing arrives after leaving');
+    await ask(x, 'joinRoom', { code, name: 'X' }); await sleep(60);
+    assert.equal(x.view.code, code); heard.length = 0;
+    await send(g.host, 'newGame'); await send(g.host, 'resetGame');
+    await send(g.host, 'removePlayer', { targetId: x.id });
+    assert.deepEqual(heard, [], 'old room cannot reach them in the new one');
+    // removed by the host, then joined elsewhere: the first room ending must not close the second
+    const y = g.players.find((p) => p !== x);
+    await send(g.host, 'removePlayer', { targetId: y.id });
+    await ask(y, 'joinRoom', { code, name: 'Y' }); await sleep(60); heard.length = 0;
+    let ended = false; y.on('gameEnded', () => (ended = true));
+    await send(g.host, 'endGame');
+    assert.equal(ended, false); assert.deepEqual(heard, []);
+    await send(other, 'startGame');
+    assert.equal(x.view.code, code); assert.equal(y.view.code, code);
+  },
 };
 
 async function onlineRestart() {
