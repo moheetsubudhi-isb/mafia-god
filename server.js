@@ -524,19 +524,27 @@ io.on('connection', (socket) => {
     if (!room) return cb && cb({ ok: false, error: 'No room with that code.' });
     if (room.phase !== 'lobby') return cb && cb({ ok: false, error: 'That game has already started.' });
     name = String(name || '').trim().slice(0, 20) || 'Player';
-    room.players[socket.id] = {
-      id: socket.id,
-      token: crypto.randomUUID(), // lets this player's browser reclaim their seat after a reconnect
-      name,
-      phone: normalizePhone(phone),
-      role: null,
-      alive: true,
-      connected: true,
-      isHost: false,
-    };
-    room.order.push(socket.id);
+    // one seat per phone: a double tap on Join, or coming back after leaving,
+    // takes the seat this phone already has instead of adding a second player
+    const seat = room.players[socket.id];
+    const returning = seat && !seat.connected;
+    if (seat) {
+      Object.assign(seat, { name, phone: normalizePhone(phone), connected: true });
+    } else {
+      room.players[socket.id] = {
+        id: socket.id,
+        token: crypto.randomUUID(), // lets this player's browser reclaim their seat after a reconnect
+        name,
+        phone: normalizePhone(phone),
+        role: null,
+        alive: true,
+        connected: true,
+        isHost: false,
+      };
+      room.order.push(socket.id);
+    }
     enterRoom(code);
-    narrate(room, `${name} joined.`);
+    if (!seat || returning) narrate(room, `${name} joined.`);
     cb && cb({ ok: true, code, token: room.players[socket.id].token });
     pushState(room);
   });

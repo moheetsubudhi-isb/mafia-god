@@ -318,6 +318,29 @@ const tests = {
     await send(other, 'startGame');
     assert.equal(x.view.code, code); assert.equal(y.view.code, code);
   },
+  async 'one phone is one player, however often it joins'() {
+    const host = await connect();
+    const { code } = await ask(host, 'createRoom', { config: { mafia: 1, doctor: 0, detective: 0 } });
+    const ps = [];
+    for (let i = 0; i < 4; i++) { const s = await connect(); await ask(s, 'joinRoom', { code, name: `P${i}` }); ps.push(s); }
+    const names = () => host.view.roster.map((p) => p.name);
+    // double tap: both taps get the same seat, and the last name typed wins
+    const [x] = ps;
+    const taps = await Promise.all([ask(x, 'joinRoom', { code, name: 'Ann' }), ask(x, 'joinRoom', { code, name: 'Anna', phone: '91' })]);
+    assert(taps[0].ok && taps[0].token === taps[1].token); await sleep(60);
+    assert.deepEqual(names(), ['Anna', 'P1', 'P2', 'P3']); assert.equal(host.view.roster[0].phone, '91');
+    // left mid-game, host goes back to the lobby, joins again
+    await send(host, 'startGame'); await ask(x, 'leaveRoom', {}); await send(host, 'resetGame');
+    assert.equal(host.view.roster[0].connected, false);
+    assert((await ask(x, 'joinRoom', { code, name: 'Anna' })).ok); await sleep(60);
+    assert.deepEqual(names(), ['Anna', 'P1', 'P2', 'P3']); assert.equal(host.view.roster[0].connected, true);
+    await send(host, 'startGame');
+    assert.equal(host.view.roster.filter((p) => p.role === 'mafia').length, 1);
+    assert.equal(x.view.you.role, host.view.roster[0].role);
+    // leaving the lobby frees the seat; joining again adds one back
+    await send(host, 'resetGame'); await ask(x, 'leaveRoom', {}); await ask(x, 'joinRoom', { code, name: 'Anna' }); await sleep(60);
+    assert.deepEqual(names(), ['P1', 'P2', 'P3', 'Anna']);
+  },
 };
 
 async function onlineRestart() {
