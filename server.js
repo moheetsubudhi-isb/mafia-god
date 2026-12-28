@@ -246,6 +246,11 @@ function buildView(room, socketId) {
       ? { msLeft: Math.max(0, room.voting.endsAt - Date.now()), votes: room.voting.votes }
       : null,
     narration: room.narration.slice(-30),
+    // last night's finding, for living detectives only; kept here so a phone
+    // that refreshes or reconnects during the day still shows it
+    investigation: me && me.alive && me.role === ROLE.DETECTIVE && room.phase === 'day'
+      ? room.investigation || null
+      : null,
     lastNight: room.lastNight, // summary of what happened at the most recent resolution
   };
 }
@@ -306,6 +311,7 @@ function startNight(room) {
   room.round += 1;
   room.night = { mafiaVotes: {}, doctorVotes: {}, detectiveVotes: {}, mafiaTie: null, chat: {} };
   room.lastNight = null;
+  room.investigation = null;
   narrate(room, `Night ${room.round} falls. The town is asleep.`);
   pushState(room);
 }
@@ -370,6 +376,7 @@ function resolveNight(room, godPick) {
     const target = room.players[investigateId];
     if (target) {
       const result = { name: target.name, isMafia: target.role === ROLE.MAFIA };
+      room.investigation = result;
       for (const p of alivePlayers(room)) {
         if (p.role === ROLE.DETECTIVE) sendTo(room, p.id, 'detectiveResult', result);
       }
@@ -710,6 +717,7 @@ io.on('connection', (socket) => {
     room.round = 0;
     room.night = null;
     room.lastNight = null;
+    room.investigation = null;
     room.winner = null;
     room.narration = [{ t: Date.now(), text: 'New game. Waiting in the lobby.' }];
     pushState(room);
@@ -729,6 +737,7 @@ io.on('connection', (socket) => {
     room.round = 0;
     room.night = null;
     room.lastNight = null;
+    room.investigation = null;
     room.winner = null;
 
     const total = room.order.length;

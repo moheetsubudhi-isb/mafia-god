@@ -341,6 +341,25 @@ const tests = {
     await send(host, 'resetGame'); await ask(x, 'leaveRoom', {}); await ask(x, 'joinRoom', { code, name: 'Anna' }); await sleep(60);
     assert.deepEqual(names(), ['P1', 'P2', 'P3', 'Anna']);
   },
+  async 'a detective keeps the finding after reconnecting, and nobody else gets it'() {
+    for (const mode of ['offline', 'online']) {
+      const g = await game(9, { mafia: 1, doctor: 0, detective: 2 }, mode);
+      const [m] = g.by('mafia'); const [d1, d2] = g.by('detective');
+      for (const d of [d1, d2]) await send(d, 'nightAction', { type: 'detective', targetId: m.id });
+      await send(m, 'nightAction', { type: 'mafia', targetId: d2.id });
+      await toDay(g);
+      const found = { name: m.view.you.name, isMafia: true };
+      const back = await rejoin(g, d1);
+      assert.deepEqual(back.view.investigation, found);
+      await send(g.host, 'startVoting');
+      assert.deepEqual(back.view.investigation, found, 'still there while voting');
+      for (const s of [g.host, ...g.players]) if (s !== back) assert.equal(s.view.investigation, null, 'also not the dead detective');
+      await send(g.host, 'endVoting');
+      assert.equal(back.view.phase, 'night'); assert.equal(back.view.investigation, null, 'gone the next night');
+      await send(g.host, 'resolveNight', { force: true });
+      assert.equal(back.view.phase, 'day'); assert.equal(back.view.investigation, null, 'nobody investigated last night');
+    }
+  },
 };
 
 async function onlineRestart() {
